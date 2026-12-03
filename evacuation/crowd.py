@@ -5,7 +5,7 @@ Supports:
   ``evacuation.algorithms`` registry (each robot can run a different algorithm!)
 - Concurrent multi-threaded planning waves via ``ThreadPoolExecutor``
 - Physical cell capacity & edge-swap conflict resolution
-- Dynamic exit self-balancing and non-overlapping outdoor assembly formation
+- Dynamic exit self-balancing and outdoor assembly formation (assembly cells hold any headcount)
 - Per-algorithm summary breakdown when multiple algorithms run together
 """
 from __future__ import annotations
@@ -292,7 +292,6 @@ def run_concurrent_crowd_simulation(
         cur_asm_dist: Dict[Coord, float],
         crowd_snap: Optional[Dict[int, Dict[Coord, int]]],
         local_crowd_snap: Optional[Dict[int, Dict[Coord, float]]],
-        occupied_asm_cells: Set[Coord],
         blocked_snap: Set[Coord],
         broadcasts_snap: List[dict],
     ) -> Tuple[str, List[Coord], float]:
@@ -302,9 +301,7 @@ def run_concurrent_crowd_simulation(
             # If blocked closures cut off an agent's isolated pocket, gracefully fall back to unblocked potential
             pfield = cur_exit_dist if ag.pos in cur_exit_dist else unblocked_exit_dist
         else:
-            targets = all_asm_zone_cells - occupied_asm_cells
-            if not targets:
-                targets = all_asm_zone_cells
+            targets = all_asm_zone_cells
             pfield = cur_asm_dist if ag.pos in cur_asm_dist else unblocked_asm_dist
 
         algo_obj = algo_instances[ag.agent_id]
@@ -333,7 +330,6 @@ def run_concurrent_crowd_simulation(
         return ag.agent_id, path, dt_ms
 
     agent_by_id = {ag.agent_id: ag for ag in agents}
-    occupied_asm: Set[Coord] = set()
     any_crowd_aware = any(algo_instances[ag.agent_id].uses_crowd_field for ag in agents)
     cur_broadcasts = closure_manager.active_broadcasts_up_to(0)
 
@@ -348,7 +344,7 @@ def run_concurrent_crowd_simulation(
                 pool.submit(
                     plan_single_worker,
                     ag, 0, exit_set, exit_dist, asm_joint_dist,
-                    crowd_snap, local_snap, occupied_asm, current_blocked, cur_broadcasts,
+                    crowd_snap, local_snap, current_blocked, cur_broadcasts,
                 )
                 for ag in agents
             ]
@@ -477,14 +473,13 @@ def run_concurrent_crowd_simulation(
                 crowd_snap, local_snap = (
                     build_crowd_reservation_fields(agents, world, t) if any_crowd_aware else (None, None)
                 )
-                occ_copy = set(occupied_asm)
                 blk_copy = set(current_blocked)
                 t_wave = time.perf_counter()
                 futures = [
                     pool.submit(
                         plan_single_worker,
                         ag, t, exit_set, exit_dist, asm_joint_dist,
-                        crowd_snap, local_snap, occ_copy, blk_copy, cur_broadcasts,
+                        crowd_snap, local_snap, blk_copy, cur_broadcasts,
                     )
                     for ag in to_replan
                 ]
@@ -517,7 +512,7 @@ def run_concurrent_crowd_simulation(
                 desired = ag.plan[ag.plan_idx + 1] if ag.plan_idx + 1 < len(ag.plan) else ag.pos
                 cap = 2 if (world.clearance[desired] >= 3 and desired not in world.is_stair and desired not in world.is_door) else 1
                 if desired in all_asm_zone_cells:
-                    cap = 3
+                    cap = len(agents)  # 集合区取消「一格一人」
 
                 swap_conflict = (desired, ag.pos) in used_edges and desired != ag.pos
                 blocked_move = desired in current_blocked and ag.pos not in current_blocked
@@ -535,7 +530,7 @@ def run_concurrent_crowd_simulation(
                         best_alt_score = float("inf")
                         risk_aware = algo_instances[ag.agent_id].uses_crowd_field
                         for nb in world.edges[ag.pos]:
-                            nb_cap = 3 if nb in all_asm_zone_cells else (2 if world.clearance[nb] >= 3 else 1)
+                            nb_cap = len(agents) if nb in all_asm_zone_cells else (2 if world.clearance[nb] >= 3 else 1)
                             if (
                                 next_occ[nb] >= nb_cap
                                 or (nb, ag.pos) in used_edges
@@ -576,7 +571,6 @@ def run_concurrent_crowd_simulation(
                 reached_asm_now = (
                     (ag.phase == PHASE_TO_ASSEMBLY or reached_exit_now)
                     and nxt in all_asm_zone_cells
-                    and nxt not in occupied_asm
                 )
                 if reached_exit_now and ag.exit_tick is None:
                     ag.exit_tick = t_next
@@ -584,7 +578,6 @@ def run_concurrent_crowd_simulation(
                 if reached_asm_now and ag.assembly_tick is None:
                     ag.assembly_tick = t_next
                     ag.assembly_slot = nxt
-                    occupied_asm.add(nxt)
 
                 pfield = exit_dist if ag.phase == PHASE_TO_EXIT else asm_joint_dist
                 crowd_others = max(0, next_occ[nxt] - 1)
