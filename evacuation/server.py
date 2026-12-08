@@ -30,6 +30,11 @@ from evacuation.world import Coord, EvacuationWorld, load_or_build_world
 
 BOOT_TIME = time.strftime('%Y-%m-%d %H:%M:%S')
 
+try:  # 出口选择插件属于可选接入层；导入失败不影响服务器启动
+    from evacuation.custom import exit_choice as _exit_choice
+except Exception:  # pragma: no cover
+    _exit_choice = None
+
 
 class SimulationService:
     """Thread-safe stateful backend holding the cached 3D building world."""
@@ -137,6 +142,17 @@ class SimulationService:
     def run_custom_simulation(self, payload: dict) -> dict:
         """Run a full custom simulation from frontend parameters and update artifacts."""
         t0 = time.perf_counter()
+
+        # 0. 网页端输入的出口决策 LLM 凭据（仅驻留进程内存，不写盘、不进 bundle）。
+        #    每次仿真都重建决策器，LLM 调用预算按次重置。
+        exit_llm = payload.get("exitChoiceLlm") or {}
+        if _exit_choice is not None:
+            _exit_choice.configure_llm(
+                api_key=str(exit_llm.get("apiKey") or ""),
+                base_url=str(exit_llm.get("baseUrl") or ""),
+                model=str(exit_llm.get("model") or ""),
+            )
+            _exit_choice.begin_run()
 
         # 1. Resolve exits & assembly points
         exits_raw = payload.get("exits") or self.default_scenario["exits"]
@@ -250,6 +266,8 @@ class SimulationService:
             commander_interval=commander_interval,
             local_vision_radius=local_vision_radius,
         )
+        if _exit_choice is not None:
+            _exit_choice.attach_run_metadata(custom_crowd)
 
         max_frame_t = max(custom_crowd["summary"]["total_ticks"], 1)
         hazard_frames = hazard.export_compact_frames(max_frame_t, step=1)

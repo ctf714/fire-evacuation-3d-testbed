@@ -419,6 +419,14 @@
             <button class="btn sm" id="presetMixBtn">轮询分配已接入算法</button>
           </div>
         </div>
+        <div style="border-top:1px solid var(--border);padding-top:7px;margin-top:2px;">
+          <div style="font-size:10px;color:var(--muted);margin-bottom:5px;">
+            出口决策 LLM（仅对「LLM 出口选择」个体生效；留空则用服务器 llm_env.sh）
+          </div>
+          <div class="form-row"><label>Base URL</label><input type="text" id="exitLlmBaseUrl" placeholder="https://api.deepseek.com/v1" style="width:185px;" /></div>
+          <div class="form-row"><label>API Key</label><input type="password" id="exitLlmApiKey" placeholder="sk-... (仅内存转发不落盘)" autocomplete="off" style="width:185px;" /></div>
+          <div class="form-row" style="margin-bottom:0;"><label>Model</label><input type="text" id="exitLlmModel" placeholder="deepseek-chat / qwen-plus" style="width:185px;" /></div>
+        </div>
         <div style="font-size:10px;color:var(--muted);margin-bottom:5px;">
           提示：可为每个个体单独选算法、改坐标，或点「📍」后直接在地图点击定位。其他算法接入方法详见根目录 <code>ALGORITHM_GUIDE.md</code>。
         </div>
@@ -972,6 +980,11 @@ async function runSimulationFromUI() {
     };
     const payload = {
       agents: configState.agents.map(a => ({ id: a.id, start: a.start, algorithm: a.algorithm })),
+      exitChoiceLlm: {
+        baseUrl: document.getElementById('exitLlmBaseUrl').value.trim(),
+        apiKey: document.getElementById('exitLlmApiKey').value.trim(),
+        model: document.getElementById('exitLlmModel').value.trim()
+      },
       fireSources: configState.fireSources,
       fireSpeedMultiplier: configState.fireSpeedMultiplier,
       defaultAlgorithm: document.getElementById('globalAlgoSel').value,
