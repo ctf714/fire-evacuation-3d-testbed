@@ -139,11 +139,32 @@ class RewardDrivenAlgorithm(EvacuationAlgorithm):
         )
 
 
-# Auto-import custom user algorithms so any class registered in custom_algorithms.py
-# becomes immediately available in the CLI and Web UI.
-try:
-    import evacuation.custom_algorithms  # noqa: F401
-except Exception as exc:
+# Auto-import custom user algorithms so any class registered in:
+# 1) ``evacuation/custom_algorithms.py`` (legacy single-file entry)
+# 2) any module inside ``evacuation/custom/*.py`` (recommended for multi-PR collaboration)
+# becomes immediately available in the CLI and Web UI without merge conflicts.
+def _load_custom_plugins() -> None:
+    import importlib
+    import pkgutil
     import sys
 
-    print(f"[WARN] Failed to import evacuation.custom_algorithms: {exc}", file=sys.stderr)
+    try:
+        import evacuation.custom_algorithms  # noqa: F401
+    except Exception as exc:
+        print(f"[WARN] Failed to import evacuation.custom_algorithms: {exc}", file=sys.stderr)
+
+    try:
+        import evacuation.custom as custom_pkg
+
+        for _finder, mod_name, is_pkg in pkgutil.iter_modules(custom_pkg.__path__):
+            if mod_name.startswith("_") or is_pkg:
+                continue
+            try:
+                importlib.import_module(f"evacuation.custom.{mod_name}")
+            except Exception as exc:
+                print(f"[WARN] Failed to import evacuation.custom.{mod_name}: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[WARN] Failed to scan evacuation.custom plugins: {exc}", file=sys.stderr)
+
+
+_load_custom_plugins()

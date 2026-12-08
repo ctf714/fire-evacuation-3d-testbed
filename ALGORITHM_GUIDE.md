@@ -6,11 +6,13 @@
 
 ## 一、3 步接入你的算法
 
-1. 打开 [`evacuation/custom_algorithms.py`](evacuation/custom_algorithms.py)（系统启动时会自动导入该模块）。
+1. **推荐（避免多人 PR 冲突）**：在 `evacuation/custom/` 目录下新建独立文件（例如 `evacuation/custom/my_algo.py`），系统启动时会自动扫描并导入该目录下所有非下划线开头的 `.py` 文件（旧单文件 [`evacuation/custom_algorithms.py`](evacuation/custom_algorithms.py) 仍保持兼容）。
 2. 继承 `EvacuationAlgorithm` 基类，使用 `@register_algorithm` 装饰器注册，并实现 `plan(self, ctx: PlanContext) -> List[Coord]`。
 3. 直接重启网页控制台或运行命令行：
    - 网页控制台：`python run_viewer.py` —— 新算法会**自动出现在前端的全局与个体算法下拉菜单中**，支持与 `reward_driven` 在同一火场混跑对比。
    - 命令行评测：`python run_simulation.py --algo <你的algo_id>`
+
+> **提交 PR 规范**：请不要修改 `evacuation/crowd.py`、`evacuation/reward.py`、`scenario.json` 等公共评测物理规则与场景配置，以保证所有接入算法在同一公平口径下对比。
 
 ---
 
