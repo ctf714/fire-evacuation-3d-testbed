@@ -18,3 +18,8 @@ exports/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local secrets (never commit)
+llm_env.sh
+.env
+*.key
