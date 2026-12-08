@@ -1,7 +1,7 @@
 """Simulation oracle constrained to last-available exit routing."""
 from collections import Counter, defaultdict, deque
-from evacuation.oracle_guides import OracleGuides
-from evacuation.floor_guides import distances
+from evacuation.guides.oracle_guides import OracleGuides
+from evacuation.guides.floor_guides import distances
 from evacuation.closures import ClosureZone, BroadcastAlert
 
 

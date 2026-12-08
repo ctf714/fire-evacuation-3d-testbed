@@ -2,7 +2,7 @@
 from collections import defaultdict
 from statistics import median
 from time import perf_counter
-from evacuation.floor_guides import FloorGuides, distances
+from evacuation.guides.floor_guides import FloorGuides, distances
 from evacuation.reward import PHASE_TO_EXIT
 
 

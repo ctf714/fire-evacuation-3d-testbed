@@ -3,7 +3,7 @@ from collections import defaultdict
 from statistics import median
 import hashlib
 import json
-from evacuation.sensor_guides import SensorGuides
+from evacuation.guides.sensor_guides import SensorGuides
 from evacuation.reward import PHASE_TO_EXIT
 
 

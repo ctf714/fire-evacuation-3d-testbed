@@ -363,12 +363,13 @@
           <div class="form-row">
             <label>引导员模式</label>
             <select id="commanderModeSel" style="flex:1;max-width:195px;">
-              ﻿<option value="off">关闭引导员</option>
+              <option value="builtin_thermal" selected>内置温度推理引导员 (免Key)</option>
+            <option value="llm_api">真实大语言模型 API (OpenAI兼容)</option>
+            <option value="off">关闭引导员</option>
             <option value="floor_static_nearest">就近广播（规则）</option>
             <option value="floor_network_llm" data-observation="local">大模型 · 仅本层观测</option>
             <option value="floor_network_llm" data-observation="eta">大模型 · 跨层到达时间规划</option>
-            <option value="floor_network_llm" data-observation="exit_window" selected>按出口通行时间分流</option>
-              <option value="off">关闭引导员</option>
+            <option value="floor_network_llm" data-observation="exit_window">按出口通行时间分流</option>
             </select>
           </div>
           <div class="form-row">
@@ -565,7 +566,7 @@ let configState = {
   agents: [],
   closedStairIds: [],
   customClosures: [],
-  commanderMode: 'floor_network_llm',
+  commanderMode: 'builtin_thermal',
   commanderInterval: 12,
   localVision: false
 };
@@ -963,7 +964,7 @@ async function runSimulationFromUI() {
     ];
     const commanderPayload = {
       mode: configState.commanderMode,
-      observation: document.getElementById('commanderModeSel').selectedOptions[0].dataset.observation,
+      observation: (document.getElementById('commanderModeSel').selectedOptions[0].dataset || {}).observation,
       interval: configState.commanderInterval,
       baseUrl: document.getElementById('llmBaseUrl').value.trim(),
       apiKey: document.getElementById('llmApiKey').value.trim(),

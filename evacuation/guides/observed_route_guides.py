@@ -1,6 +1,6 @@
 """Sensor-only guide. Qwen interprets alarm trends, static graph ranks goals."""
-from evacuation.floor_guides import distances
-from evacuation.sensor_guides import SensorGuides
+from evacuation.guides.floor_guides import distances
+from evacuation.guides.sensor_guides import SensorGuides
 
 
 class ObservedRouteGuides(SensorGuides):

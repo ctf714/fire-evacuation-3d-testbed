@@ -83,3 +83,33 @@
   - 冲突侧移时丢弃偏离的旧路线，避免折返。
 
 详见 `VERSION.md` 中的文件哈希，可与并入前的版本逐项核对。
+
+## 7. 代码结构
+
+```
+evacuation/
+  guides/                     引导员策略子包
+    __init__.py               统一导出
+    exit_window_guides.py     本机制
+    oracle_guides.py          基类（真值打包、计划校验、执行）
+    floor_guides.py           楼层距离场基类
+    sensor_guides.py          区域广播基类
+    network_guides.py         三个局部信息模式
+    observed_route_guides.py  就近广播
+    stair_meter.py            梯段放行计费
+    route_observations.py     路线证据
+    network_closure.py        旧版自由封段
+    closure_zones.py          旧版封后分区
+  crowd.py                    主循环（引导员复核、下达、封段禁入）
+  commander.py                模式路由（observation）
+
+tests/
+  check_windows.py            离线验收：默认场景或 --bundle 回放
+```
+
+验收：
+
+```powershell
+python tests/check_windows.py                        # 仓库默认 scenario.json
+python tests/check_windows.py --bundle replay.zip    # 用回放包里的起点与火源
+```

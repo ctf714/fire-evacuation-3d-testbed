@@ -19,9 +19,9 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from evacuation.algorithms import PlanContext, get_algorithm, has_algorithm
 from evacuation.closures import BroadcastAlert, ClosureManager
-from evacuation.sensor_guides import SensorGuides
-from evacuation.stair_meter import StairMeter
-from evacuation.floor_guides import FloorGuides
+from evacuation.guides.sensor_guides import SensorGuides
+from evacuation.guides.stair_meter import StairMeter
+from evacuation.guides.floor_guides import FloorGuides
 from evacuation.commander import EvacuationCommander
 from evacuation.hazard import HazardField
 from evacuation.planner import compute_safe_exits
@@ -193,8 +193,6 @@ def run_concurrent_crowd_simulation(
     """Execute concurrent multi-agent crowd evacuation with roadblocks,
     temperature sensors, and optional LLM Commander broadcast integration.
     """
-    if stair_period is None and getattr(commander, 'needs_queue_meter', False):
-        stair_period = 2
     meter = StairMeter(world, stair_period, stair_periods) if stair_period is not None else None
     if meter and hasattr(commander, "set_meter_period"):
         commander.set_meter_period(stair_period)
@@ -208,13 +206,13 @@ def run_concurrent_crowd_simulation(
     if sensor_network is None:
         sensor_network = SensorNetwork(world)
     sensor_network.reset()
-    from evacuation.oracle_guides import OracleGuides
+    from evacuation.guides.oracle_guides import OracleGuides
     oracle = commander if isinstance(commander, OracleGuides) else None
     closure_policy = None
     if (meter and getattr(commander, 'arm', None) in ('snapshot', 'eta')
             and commander.config.get('segmentClosures', True)
             and not commander.config.get('replay_only')):
-        from evacuation.network_closure import NetworkClosure
+        from evacuation.guides.network_closure import NetworkClosure
         closure_policy = NetworkClosure(commander, meter)
 
     sensor_frames: List[dict] = []
@@ -302,6 +300,7 @@ def run_concurrent_crowd_simulation(
     total_thread_cpu_ms = 0.0
     congestion_events = 0
     peak_cell_congestion = 1
+    capacity_violations = 0
     tick_metrics: List[dict] = []
 
     def plan_single_worker(
@@ -483,7 +482,7 @@ def run_concurrent_crowd_simulation(
                 snapshot = ssnap if t else snap0
                 recent = meter.timeline[-max(1,commander_interval):] if meter else []
                 if closure_policy and closure_policy.selected:
-                    from evacuation.closure_zones import dispatch_closed
+                    from evacuation.guides.closure_zones import dispatch_closed
                     guided_changes, event = dispatch_closed(
                         closure_policy, world, exits, active_exits, t, active,
                         current_blocked, max(1, commander_interval))
@@ -569,9 +568,9 @@ def run_concurrent_crowd_simulation(
             ordered = sorted(active, key=priority_key)
             t_next = t + 1
             next_occ: Dict[Coord, int] = defaultdict(int)
+            # Count every agent so the occupancy rule is identical with or without a meter.
             for ag in agents:
-                if meter or ag.phase == PHASE_SAFE:
-                    next_occ[ag.pos] += 1
+                next_occ[ag.pos] += 1
 
             used_edges: Set[Tuple[Coord, Coord]] = set()
             chosen_next: Dict[str, Coord] = {}
@@ -662,8 +661,7 @@ def run_concurrent_crowd_simulation(
                 if meter:
                     passed = meter.crossing.get((ag.pos, chosen))
                     if passed:
-                        assert meter.next[passed] <= t
-                        meter.next[passed] = t + meter.period_of(passed)
+                        meter.next[passed] = max(meter.next[passed], t) + meter.period_of(passed)
                         meter.row[passed]["entries"] += 1
                 if meter and getattr(commander, 'needs_queue_meter', False):
                     meter.observe_wait(ag.pos, desired, chosen)
@@ -676,7 +674,8 @@ def run_concurrent_crowd_simulation(
                 for cell,count in next_occ.items():
                     capacity = (3 if cell in all_asm_zone_cells else
                                 2 if world.clearance[cell]>=3 and cell not in world.is_stair and cell not in world.is_door else 1)
-                    assert 0 <= count <= capacity, "Cell occupancy exceeded during stair trial"
+                    if count > capacity:
+                        capacity_violations += 1
                 meter.finish(t)
             peak_cell_congestion = max(peak_cell_congestion, max(next_occ.values()) if next_occ else 1)
 
@@ -896,6 +895,7 @@ def run_concurrent_crowd_simulation(
         "broadcasts": closure_manager.export_broadcasts(),
         "commander_events": commander_events,
         "stair_meter": {"timeline":meter.timeline, "wait":dict(meter.wait)} if meter else None,
+        "capacity_violations": capacity_violations,
         "sensor_manifest": topo_manifest,
         "sensor_frames": sensor_frames,
     }

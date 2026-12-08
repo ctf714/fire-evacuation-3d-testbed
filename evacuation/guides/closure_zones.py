@@ -1,5 +1,5 @@
 """Build post-closure PA zones on the remaining directed descent routes."""
-from evacuation.floor_guides import distances
+from evacuation.guides.floor_guides import distances
 from evacuation.reward import PHASE_TO_EXIT
 
 

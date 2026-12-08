@@ -1,6 +1,6 @@
 """Privileged simulation-only building commander; no sensor inference."""
 from collections import Counter, defaultdict, deque
-from evacuation.floor_guides import FloorGuides, distances
+from evacuation.guides.floor_guides import FloorGuides, distances
 from evacuation.closures import ClosureZone, BroadcastAlert
 from evacuation.reward import PHASE_TO_EXIT
 

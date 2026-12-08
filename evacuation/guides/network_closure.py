@@ -15,7 +15,7 @@ class NetworkClosure:
     )
 
     def __init__(self, guide, meter):
-        from evacuation.route_observations import RouteObservations
+        from evacuation.guides.route_observations import RouteObservations
         self.route_observations = RouteObservations(meter)
         self.guide = guide
         self.upper = {}
