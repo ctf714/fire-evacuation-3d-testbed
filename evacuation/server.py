@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import http.server
 import json
+import socket
 import socketserver
 import threading
 import time
@@ -26,6 +27,8 @@ from evacuation.hazard import FireIgnition, HazardConfig, HazardField
 from evacuation.reward import RewardConfig
 from evacuation.sensors import SensorNetwork
 from evacuation.world import Coord, EvacuationWorld, load_or_build_world
+
+BOOT_TIME = time.strftime('%Y-%m-%d %H:%M:%S')
 
 
 class SimulationService:
@@ -97,7 +100,7 @@ class SimulationService:
         if not has_algorithm(default_algorithm):
             default_algorithm = "reward_driven"
         fpos = fire_positions or [tuple(ig["position"]) for ig in self.default_scenario["fireSources"]]
-        starts = sample_distributed_starts(self.world, fpos, count=max(1, min(80, num_agents)), seed=seed)
+        starts = sample_distributed_starts(self.world, fpos, count=max(1, min(120, num_agents)), seed=seed)
         return [
             {
                 "id": f"R{i + 1:02d}",
@@ -199,7 +202,7 @@ class SimulationService:
         agents_raw = payload.get("agents")
         if agents_raw and isinstance(agents_raw, list):
             agent_specs = []
-            for idx, a in enumerate(agents_raw[:80]):
+            for idx, a in enumerate(agents_raw[:120]):
                 aid = str(a.get("id") or f"R{idx + 1:02d}")
                 pos = self.world.snap_node(tuple(int(v) for v in a["start"]))
                 algo = str(a.get("algorithm") or default_algo)
@@ -207,7 +210,7 @@ class SimulationService:
                     algo = default_algo
                 agent_specs.append({"id": aid, "start": pos, "algorithm": algo, "params": a.get("params")})
         else:
-            num_agents = max(1, min(80, int(payload.get("numAgents", 30))))
+            num_agents = max(1, min(120, int(payload.get("numAgents", 30))))
             seed = int(payload.get("seed", 42))
             sampled = self.sample_agents(num_agents, default_algo, seed, [ig.position for ig in ignitions])
             agent_specs = [{"id": a["id"], "start": tuple(a["start"]), "algorithm": a["algorithm"]} for a in sampled]
@@ -242,6 +245,8 @@ class SimulationService:
             closure_manager=closure_mgr,
             sensor_network=SensorNetwork(self.world),
             commander=commander,
+            stair_period=payload.get("stairPeriod"),
+            stair_periods=payload.get("stairPeriods"),
             commander_interval=commander_interval,
             local_vision_radius=local_vision_radius,
         )
@@ -268,6 +273,17 @@ class SimulationService:
         bundle = {
             "meta": {
                 "title": "教学楼 3D 火灾疏散算法测试台",
+                "runConfig": {
+                    "commanderMode": str((commander_cfg or {}).get("mode", "off")),
+                    "observation": (commander_cfg or {}).get("observation"),
+                    "model": (commander_cfg or {}).get("model"),
+                    "endpointHost": str((commander_cfg or {}).get("baseUrl", "")).split("/")[2] if "//" in str((commander_cfg or {}).get("baseUrl", "")) else None,
+                    "localVisionRadius": local_vision_radius,
+                    "stairPeriod": payload.get("stairPeriod"),
+                    "maxWorkers": max_workers,
+                    "replanInterval": replan_interval,
+                    "totalTicks": total_ticks,
+                },
                 "bounds": list(self.world.bounds),
                 "maxTick": max_frame_t,
                 "fireSpeedMultiplier": speed_mult,
@@ -321,6 +337,19 @@ class EvacuationHTTPHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?")[0]
+        if path == "/api/version":
+            import importlib, hashlib, os
+            info = {"pid": os.getpid(), "started": BOOT_TIME,
+                    "commander_sha": hashlib.sha256(
+                        Path(__file__).with_name("commander.py").read_bytes()).hexdigest()[:12],
+                    "modes": {}}
+            for name in ("oracle_guides", "exit_window_guides", "closure_zones",
+                         "route_observations", "network_closure"):
+                try:
+                    info["modes"][name] = bool(importlib.import_module(f"evacuation.{name}"))
+                except Exception as err:
+                    info["modes"][name] = type(err).__name__
+            return self._send_json(info)
         if path == "/api/meta":
             self._send_json(self.service.get_meta())
             return
@@ -367,8 +396,15 @@ class EvacuationHTTPHandler(http.server.SimpleHTTPRequestHandler):
 
 
 class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    allow_reuse_address = True
+    # Windows otherwise lets several processes share 8765, and the browser may
+    # reach a stale build. Refuse the second bind instead.
+    allow_reuse_address = False
     daemon_threads = True
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def start_server(root: Path, host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
@@ -386,7 +422,29 @@ def start_server(root: Path, host: str = "127.0.0.1", port: int = 8765, open_bro
     BoundHandler.service = service
     handler_factory = functools.partial(BoundHandler, directory=str(root))
 
-    with ReusableThreadingHTTPServer((host, port), handler_factory) as httpd:
+    httpd = None
+    for attempt in range(30):
+        try:
+            httpd = ReusableThreadingHTTPServer((host, port), handler_factory)
+            break
+        except OSError as err:
+            # A live server answers; a socket still in TIME_WAIT does not.
+            live = False
+            try:
+                with socket.create_connection((host, port), timeout=0.5):
+                    live = True
+            except OSError:
+                live = False
+            if live:
+                print(f"端口 {port} 正在被另一个服务占用（{err}）。请先结束旧进程，否则页面会连到旧版本。", flush=True)
+                raise SystemExit(1)
+            if attempt == 0:
+                print(f"端口 {port} 刚释放、仍在 TIME_WAIT，等待其冷却后自动重试…", flush=True)
+            time.sleep(2)
+    if httpd is None:
+        print(f"端口 {port} 在两分钟内仍无法绑定，请换一个端口或重启终端。", flush=True)
+        raise SystemExit(1)
+    with httpd:
         url = f"http://{host}:{port}/visualizer/index.html"
         print(f"Interactive Fire Evacuation Studio running at: {url}", flush=True)
         print("Press Ctrl+C to stop.", flush=True)

@@ -19,6 +19,9 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from evacuation.algorithms import PlanContext, get_algorithm, has_algorithm
 from evacuation.closures import BroadcastAlert, ClosureManager
+from evacuation.sensor_guides import SensorGuides
+from evacuation.stair_meter import StairMeter
+from evacuation.floor_guides import FloorGuides
 from evacuation.commander import EvacuationCommander
 from evacuation.hazard import HazardField
 from evacuation.planner import compute_safe_exits
@@ -99,7 +102,7 @@ def sample_distributed_starts(
     import random
 
     rng = random.Random(seed)
-    count = max(1, min(count, 80))
+    count = max(1, min(count, 120))
     if count <= 4:
         floor_quotas = {f: (1 if f <= count else 0) for f in (1, 2, 3, 4)}
     else:
@@ -184,10 +187,19 @@ def run_concurrent_crowd_simulation(
     commander: Optional[EvacuationCommander] = None,
     commander_interval: int = 12,
     local_vision_radius: Optional[int] = None,
+    stair_period: Optional[int] = None,
+    stair_periods: Optional[Dict[str, int]] = None,
 ) -> dict:
     """Execute concurrent multi-agent crowd evacuation with roadblocks,
     temperature sensors, and optional LLM Commander broadcast integration.
     """
+    if stair_period is None and getattr(commander, 'needs_queue_meter', False):
+        stair_period = 2
+    meter = StairMeter(world, stair_period, stair_periods) if stair_period is not None else None
+    if meter and hasattr(commander, "set_meter_period"):
+        commander.set_meter_period(stair_period)
+    if meter and commander is not None and hasattr(commander, "set_period_lookup"):
+        commander.set_period_lookup(meter.period_of)
     t_wall_start = time.perf_counter()
 
     # Initialize closure manager & sensor network if not explicitly supplied
@@ -196,6 +208,14 @@ def run_concurrent_crowd_simulation(
     if sensor_network is None:
         sensor_network = SensorNetwork(world)
     sensor_network.reset()
+    from evacuation.oracle_guides import OracleGuides
+    oracle = commander if isinstance(commander, OracleGuides) else None
+    closure_policy = None
+    if (meter and getattr(commander, 'arm', None) in ('snapshot', 'eta')
+            and commander.config.get('segmentClosures', True)
+            and not commander.config.get('replay_only')):
+        from evacuation.network_closure import NetworkClosure
+        closure_policy = NetworkClosure(commander, meter)
 
     sensor_frames: List[dict] = []
     commander_events: List[dict] = []
@@ -307,6 +327,9 @@ def run_concurrent_crowd_simulation(
                 targets = all_asm_zone_cells
             pfield = cur_asm_dist if ag.pos in cur_asm_dist else unblocked_asm_dist
 
+        order = commander.orders.get(ag.agent_id) if isinstance(commander, FloorGuides) else None
+        if order and ag.phase == PHASE_TO_EXIT:
+            _, targets, pfield, _ = order
         algo_obj = algo_instances[ag.agent_id]
         ctx = PlanContext(
             agent_id=ag.agent_id,
@@ -375,7 +398,7 @@ def run_concurrent_crowd_simulation(
             if t > 0:
                 ssnap = sensor_network.sample(hazard, t)
                 sensor_frames.append({"t": t, "readings": ssnap["readings"]})
-                if commander is not None and (t == 4 or (t % max(4, commander_interval) == 0)):
+                if commander is not None and not isinstance(commander, FloorGuides) and (t == 4 or (t % max(4, commander_interval) == 0)):
                     llm_payload = sensor_network.to_llm_payload(ssnap)
                     decision = commander.decide(
                         tick=t,
@@ -420,6 +443,16 @@ def run_concurrent_crowd_simulation(
                             commander_broadcasted = True
 
             # 2. Check dynamic roadblock & safe-exit changes -> recompute blocked geodesic potentials!
+            if closure_policy:
+                closure_policy.route_observations.exits = tuple(exits)
+                decision = closure_policy.review(t, max(1, commander_interval),
+                    (ssnap if t else snap0)['readings'], meter.timeline, closure_manager)
+                if decision:
+                    commander_events.append(decision)
+            oracle_event = None
+            if oracle:
+                oracle_event = oracle.review(world, hazard, meter, exits, active, t,
+                                            closure_manager, max(1, commander_interval))
             new_blocked = closure_manager.active_blocked_cells(t)
             blocked_changed = new_blocked != current_blocked
             if blocked_changed:
@@ -438,12 +471,42 @@ def run_concurrent_crowd_simulation(
 
             cur_broadcasts = closure_manager.active_broadcasts_up_to(t)
 
+            guided_changes = set()
+            if oracle:
+                guided_changes, delivery = oracle.dispatch_orders(world, active, current_blocked, active_exits)
+                if oracle_event is not None or delivery:
+                    if oracle_event is None:
+                        oracle_event = dict(tick=t, commander_mode='oracle')
+                    oracle_event['orders'] = delivery
+                    commander_events.append(oracle_event)
+            elif isinstance(commander, SensorGuides):
+                snapshot = ssnap if t else snap0
+                recent = meter.timeline[-max(1,commander_interval):] if meter else []
+                if closure_policy and closure_policy.selected:
+                    from evacuation.closure_zones import dispatch_closed
+                    guided_changes, event = dispatch_closed(
+                        closure_policy, world, exits, active_exits, t, active,
+                        current_blocked, max(1, commander_interval))
+                else:
+                    guided_changes, event = commander.dispatch(world, exits, t, active, snapshot["readings"],
+                                                              recent, max(1,commander_interval))
+                if event:
+                    commander_events.append(event)
+            elif isinstance(commander, FloorGuides):
+                if meter:
+                    commander.queue = meter.queue
+                    commander.period = meter.period
+                guided_changes, event = commander.refresh(world, hazard, t, active, active_exits,
+                                                         current_blocked, max(1, commander_interval))
+                if event:
+                    commander_events.append(event)
+
             # 3. Trigger concurrent replanning when closures/broadcasts/hazards change
             to_replan: List[AgentState] = []
             for ag in active:
                 algo_obj = algo_instances[ag.agent_id]
                 reason = False
-                if blocked_changed or commander_broadcasted:
+                if blocked_changed or commander_broadcasted or ag.agent_id in guided_changes:
                     reason = True
                 elif ag.plan_idx + 1 >= len(ag.plan):
                     reason = True
@@ -507,21 +570,49 @@ def run_concurrent_crowd_simulation(
             t_next = t + 1
             next_occ: Dict[Coord, int] = defaultdict(int)
             for ag in agents:
-                if ag.phase == PHASE_SAFE:
+                if meter or ag.phase == PHASE_SAFE:
                     next_occ[ag.pos] += 1
 
             used_edges: Set[Tuple[Coord, Coord]] = set()
             chosen_next: Dict[str, Coord] = {}
 
+            if meter:
+                meter.begin(t, active)
             for ag in ordered:
+                if meter:
+                    next_occ[ag.pos] -= 1
                 desired = ag.plan[ag.plan_idx + 1] if ag.plan_idx + 1 < len(ag.plan) else ag.pos
+                order = commander.orders.get(ag.agent_id) if isinstance(commander, FloorGuides) else None
+                guide_field = order[2] if order and not commander.goal_only and ag.phase == PHASE_TO_EXIT else None
+                if guide_field is not None and (desired not in world.edges[ag.pos] or
+                        guide_field.get(desired, float("inf")) >= guide_field.get(ag.pos, 0)):
+                    candidates = [p for p in world.edges[ag.pos]
+                                  if guide_field.get(p, float("inf")) < guide_field.get(ag.pos, 0)
+                                  and not hazard.is_lethal(p, t_next) and p not in current_blocked]
+                    desired = min(candidates, key=lambda p: (guide_field[p], hazard.get_heat(p, t_next), p),
+                                  default=ag.pos)
+                    ag.plan, ag.plan_idx = [ag.pos, desired], 0
+                if order and commander.goal_only and desired != ag.pos and desired not in world.edges[ag.pos]:
+                    desired = ag.pos
+                    ag.plan, ag.plan_idx = [ag.pos], 0
                 cap = 2 if (world.clearance[desired] >= 3 and desired not in world.is_stair and desired not in world.is_door) else 1
                 if desired in all_asm_zone_cells:
                     cap = 3
 
+                if oracle and any(desired in zone.cells and ag.pos not in zone.cells for zone in oracle.closed.values()):
+                    desired = ag.pos
+                    ag.plan, ag.plan_idx = [ag.pos], 0
                 swap_conflict = (desired, ag.pos) in used_edges and desired != ag.pos
                 blocked_move = desired in current_blocked and ag.pos not in current_blocked
-                if next_occ[desired] < cap and not swap_conflict and not blocked_move and not hazard.is_lethal(desired, t_next):
+                if closure_policy and desired in closure_policy.entry_cells and ag.pos not in closure_policy.entry_cells:
+                    blocked_move = True
+                gate = meter.crossing.get((ag.pos, desired)) if meter else None
+                if gate and meter.next[gate] > t and not blocked_move and not hazard.is_lethal(desired,t_next):
+                    chosen = ag.pos
+                    meter.wait[ag.agent_id] += 1
+                    meter.row[gate]["denied"] += 1
+                    ag.stall_ticks += 1
+                elif next_occ[desired] < cap and not swap_conflict and not blocked_move and not hazard.is_lethal(desired, t_next):
                     chosen = desired
                     ag.plan_idx += 1
                     ag.stall_ticks = 0
@@ -531,13 +622,22 @@ def run_concurrent_crowd_simulation(
                     ag.stall_ticks += 1
                     if ag.stall_ticks >= 1:
                         pfield = exit_dist if ag.phase == PHASE_TO_EXIT else asm_joint_dist
+                        if guide_field is not None:
+                            pfield = guide_field
                         best_alt = None
                         best_alt_score = float("inf")
                         risk_aware = algo_instances[ag.agent_id].uses_crowd_field
                         for nb in world.edges[ag.pos]:
                             nb_cap = 3 if nb in all_asm_zone_cells else (2 if world.clearance[nb] >= 3 else 1)
+                            if meter and (nb in world.is_stair or nb in world.is_door) and nb not in all_asm_zone_cells:
+                                nb_cap = 1
                             if (
-                                next_occ[nb] >= nb_cap
+                                (guide_field is not None and (pfield.get(nb,float("inf")) > pfield.get(ag.pos,0)
+                                     or ((nb in world.is_stair or nb in world.is_door) and next_occ[nb] >= 1)))
+                                or (meter and meter.next[meter.crossing.get((ag.pos,nb))] > t)
+                                or (closure_policy and nb in closure_policy.entry_cells and ag.pos not in closure_policy.entry_cells)
+                                or (oracle and any(nb in zone.cells and ag.pos not in zone.cells for zone in oracle.closed.values()))
+                                or next_occ[nb] >= nb_cap
                                 or (nb, ag.pos) in used_edges
                                 or (nb in current_blocked and ag.pos not in current_blocked)
                                 or hazard.is_lethal(nb, t_next)
@@ -551,13 +651,31 @@ def run_concurrent_crowd_simulation(
                                 best_alt = nb
                         if best_alt is not None and best_alt_score <= pfield.get(ag.pos, 999.0) + 2.5:
                             chosen = best_alt
+                            if oracle and best_alt != desired:
+                                ag.plan, ag.plan_idx = [best_alt], 0
                             ag.stall_ticks = 0
+                            if closure_policy and closure_policy.selected and best_alt != desired:
+                                ag.plan, ag.plan_idx = [best_alt], 0
 
+                if meter:
+                    passed = meter.crossing.get((ag.pos, chosen))
+                    if passed:
+                        assert meter.next[passed] <= t
+                        meter.next[passed] = t + meter.period_of(passed)
+                        meter.row[passed]["entries"] += 1
+                if meter and getattr(commander, 'needs_queue_meter', False):
+                    meter.observe_wait(ag.pos, desired, chosen)
                 chosen_next[ag.agent_id] = chosen
                 next_occ[chosen] += 1
                 if chosen != ag.pos:
                     used_edges.add((ag.pos, chosen))
 
+            if meter:
+                for cell,count in next_occ.items():
+                    capacity = (3 if cell in all_asm_zone_cells else
+                                2 if world.clearance[cell]>=3 and cell not in world.is_stair and cell not in world.is_door else 1)
+                    assert 0 <= count <= capacity, "Cell occupancy exceeded during stair trial"
+                meter.finish(t)
             peak_cell_congestion = max(peak_cell_congestion, max(next_occ.values()) if next_occ else 1)
 
             for ag in agents:
@@ -775,6 +893,7 @@ def run_concurrent_crowd_simulation(
         "closures": closure_manager.export_zones(),
         "broadcasts": closure_manager.export_broadcasts(),
         "commander_events": commander_events,
+        "stair_meter": {"timeline":meter.timeline, "wait":dict(meter.wait)} if meter else None,
         "sensor_manifest": topo_manifest,
         "sensor_frames": sensor_frames,
     }
