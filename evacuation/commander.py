@@ -378,6 +378,18 @@ def create_commander(config: Optional[dict]) -> Optional[EvacuationCommander]:
     mode = str(config.get("mode", "off")).lower()
     if mode in ("off", "none", "disabled", ""):
         return None
+    if mode == "floor_static_nearest":
+        from evacuation.guides.observed_route_guides import StaticNearbyGuides
+        return StaticNearbyGuides(dict(config, forecast_model=False))
+    if mode == "floor_network_llm":
+        if config.get('observation') == 'exit_window':
+            from evacuation.guides.exit_window_guides import ExitWindowGuides
+            return ExitWindowGuides(config)
+        if config.get('observation') == 'oracle':
+            from evacuation.guides.oracle_guides import OracleGuides
+            return OracleGuides(config)
+        from evacuation.guides.network_guides import NetworkGuides
+        return NetworkGuides(config)
     if mode == "llm_api":
         base_url = str(config.get("baseUrl") or "").strip()
         model = str(config.get("model") or "").strip()

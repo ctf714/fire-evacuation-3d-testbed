@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -30,7 +31,12 @@ def main() -> None:
     parser.add_argument("--rebuild-world", action="store_true", help="Force re-parsing assets/a1 chunks")
     parser.add_argument("--agents", type=int, default=None, help="Override number of crowd agents")
     parser.add_argument("--workers", type=int, default=None, help="Override concurrent worker thread count")
-    parser.add_argument("--commander", default="builtin_thermal", choices=["off", "builtin_thermal"], help="Commander mode")
+    parser.add_argument("--commander", default="builtin_thermal",
+                        choices=["off", "builtin_thermal", "llm_api", "floor_static_nearest", "floor_network_llm"],
+                        help="Commander mode")
+    parser.add_argument("--observation", default="eta", choices=["local", "snapshot", "eta", "oracle", "exit_window"],
+                        help="Observation arm for floor_network_llm")
+    parser.add_argument("--stair-period", type=int, default=None, help="Minimum ticks between two crossings of the same interfloor flight (0 = measure only)")
     parser.add_argument("--close-stair", action="append", default=[], help="Manually close stairwell ID (e.g. STAIR_NC)")
     parser.add_argument("--local-vision", type=int, default=0, help="Enable local vision radius (0 = global)")
     args = parser.parse_args()
@@ -137,7 +143,13 @@ def main() -> None:
     closure_mgr = ClosureManager(world, max_ticks=max_ticks)
     for sid in args.close_stair:
         closure_mgr.add_preset_closure(sid, start_tick=0, source="manual", reason="命令行手动封锁")
-    commander = create_commander({"mode": args.commander})
+    if args.commander == "floor_network_llm" and args.stair_period is None:
+        # Keep physics explicit: the queue meter is only enabled when the CLI asks for it,
+        # but the network modes need one to model release intervals.
+        args.stair_period = 2
+    commander = create_commander({"mode": args.commander, "observation": args.observation,
+                                  "baseUrl": os.getenv("GUIDE_BASE_URL", ""),
+                                  "apiKey": os.getenv("GUIDE_API_KEY", ""), "model": os.getenv("GUIDE_MODEL", "")})
     lvr = args.local_vision if args.local_vision > 0 else None
 
     crowd_res = run_concurrent_crowd_simulation(
@@ -155,6 +167,7 @@ def main() -> None:
         sensor_network=SensorNetwork(world),
         commander=commander,
         local_vision_radius=lvr,
+        stair_period=args.stair_period,
     )
     sr = crowd_res["summary"]
     print(
