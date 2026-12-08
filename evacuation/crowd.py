@@ -515,6 +515,11 @@ def run_concurrent_crowd_simulation(
 
             for ag in ordered:
                 desired = ag.plan[ag.plan_idx + 1] if ag.plan_idx + 1 < len(ag.plan) else ag.pos
+                # Enforce strict graph adjacency so stale plans or custom policies can never teleport
+                if desired != ag.pos and desired not in world.edges[ag.pos]:
+                    desired = ag.pos
+                    ag.plan = [ag.pos]
+                    ag.plan_idx = 0
                 cap = 2 if (world.clearance[desired] >= 3 and desired not in world.is_stair and desired not in world.is_door) else 1
                 if desired in all_asm_zone_cells:
                     cap = 3
@@ -551,6 +556,8 @@ def run_concurrent_crowd_simulation(
                                 best_alt = nb
                         if best_alt is not None and best_alt_score <= pfield.get(ag.pos, 999.0) + 2.5:
                             chosen = best_alt
+                            ag.plan = [chosen]  # Invalidate stale plan so next tick replans from best_alt
+                            ag.plan_idx = 0
                             ag.stall_ticks = 0
 
                 chosen_next[ag.agent_id] = chosen
