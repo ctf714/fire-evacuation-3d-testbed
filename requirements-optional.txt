@@ -1,0 +1,12 @@
+# 可选依赖：仅 evacuation/custom/jupedsim_local.py（JuPedSim 局部行走）算法需要。
+# 安装（在 3d_testbed 目录、激活 .venv 后）：
+#   pip install -r requirements-optional.txt
+# 国内网络可加镜像：
+#   pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-optional.txt
+#
+# 注意：jupedsim 会连带安装 pyside6 / vtk，下载量较大（约 150 MB）。
+# 不装也能启动，jupedsim_local 会自动回退到 reward_driven。
+# 该算法是实验性可选项；如不需要，删除本文件与 evacuation/custom/jupedsim_local.py 即可。
+
+jupedsim==1.4.2
+shapely>=2.0
