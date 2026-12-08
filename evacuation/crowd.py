@@ -193,9 +193,17 @@ def run_concurrent_crowd_simulation(
     """Execute concurrent multi-agent crowd evacuation with roadblocks,
     temperature sensors, and optional LLM Commander broadcast integration.
     """
-    meter = StairMeter(world, stair_period, stair_periods) if stair_period is not None else None
+    from evacuation.guides.oracle_guides import OracleGuides
+    oracle = commander if isinstance(commander, OracleGuides) else None
+    effective_stair_period = stair_period
+    if effective_stair_period is None and (
+        oracle is not None or getattr(commander, "needs_queue_meter", False)
+    ):
+        # Measure-only meter (period=0: no stair throttling) when guides need crossing/queue geometry
+        effective_stair_period = 0
+    meter = StairMeter(world, effective_stair_period, stair_periods) if effective_stair_period is not None else None
     if meter and hasattr(commander, "set_meter_period"):
-        commander.set_meter_period(stair_period)
+        commander.set_meter_period(effective_stair_period)
     if meter and commander is not None and hasattr(commander, "set_period_lookup"):
         commander.set_period_lookup(meter.period_of)
     t_wall_start = time.perf_counter()
@@ -206,8 +214,6 @@ def run_concurrent_crowd_simulation(
     if sensor_network is None:
         sensor_network = SensorNetwork(world)
     sensor_network.reset()
-    from evacuation.guides.oracle_guides import OracleGuides
-    oracle = commander if isinstance(commander, OracleGuides) else None
     closure_policy = None
     if (meter and getattr(commander, 'arm', None) in ('snapshot', 'eta')
             and commander.config.get('segmentClosures', True)
@@ -568,9 +574,10 @@ def run_concurrent_crowd_simulation(
             ordered = sorted(active, key=priority_key)
             t_next = t + 1
             next_occ: Dict[Coord, int] = defaultdict(int)
-            # Count every agent so the occupancy rule is identical with or without a meter.
+            # Count every non-incapacitated agent so occupancy is identical with or without a meter.
             for ag in agents:
-                next_occ[ag.pos] += 1
+                if ag.phase != PHASE_INCAPACITATED:
+                    next_occ[ag.pos] += 1
 
             used_edges: Set[Tuple[Coord, Coord]] = set()
             chosen_next: Dict[str, Coord] = {}
@@ -578,8 +585,7 @@ def run_concurrent_crowd_simulation(
             if meter:
                 meter.begin(t, active)
             for ag in ordered:
-                if meter:
-                    next_occ[ag.pos] -= 1
+                next_occ[ag.pos] -= 1
                 desired = ag.plan[ag.plan_idx + 1] if ag.plan_idx + 1 < len(ag.plan) else ag.pos
                 order = commander.orders.get(ag.agent_id) if isinstance(commander, FloorGuides) else None
                 guide_field = order[2] if order and not commander.goal_only and ag.phase == PHASE_TO_EXIT else None
