@@ -189,6 +189,7 @@ def run_concurrent_crowd_simulation(
     local_vision_radius: Optional[int] = None,
     stair_period: Optional[int] = None,
     stair_periods: Optional[Dict[str, int]] = None,
+    resolve_unfinished_as_incapacitated: bool = False,
 ) -> dict:
     """Execute concurrent multi-agent crowd evacuation with roadblocks,
     temperature sensors, and optional LLM Commander broadcast integration.
@@ -257,8 +258,8 @@ def run_concurrent_crowd_simulation(
             if n[1] <= 4 and abs(n[0] - center[0]) + abs(n[2] - center[2]) <= 8
         }
     all_asm_zone_cells: Set[Coord] = set().union(*asm_zones.values())
-    unblocked_asm_dist = world.geodesic_distances(assembly_points)
-    asm_joint_dist = world.geodesic_distances(assembly_points, blocked=current_blocked) if current_blocked else dict(unblocked_asm_dist)
+    unblocked_asm_dist = world.geodesic_distances(list(all_asm_zone_cells))
+    asm_joint_dist = world.geodesic_distances(list(all_asm_zone_cells), blocked=current_blocked) if current_blocked else dict(unblocked_asm_dist)
 
     # Sample initial sensor snapshot t=0
     snap0 = sensor_network.sample(hazard, 0)
@@ -362,6 +363,7 @@ def run_concurrent_crowd_simulation(
 
     agent_by_id = {ag.agent_id: ag for ag in agents}
     occupied_asm: Set[Coord] = set()
+    asm_occ_version: int = 0
     any_crowd_aware = any(algo_instances[ag.agent_id].uses_crowd_field for ag in agents)
     cur_broadcasts = closure_manager.active_broadcasts_up_to(0)
 
@@ -470,9 +472,14 @@ def run_concurrent_crowd_simulation(
                 exit_set = set(active_exits)
                 unblocked_exit_dist = world.geodesic_distances(active_exits)
 
+            asm_changed = len(occupied_asm) != asm_occ_version
             if blocked_changed or exits_changed:
                 exit_dist = world.geodesic_distances(active_exits, blocked=current_blocked) if current_blocked else dict(unblocked_exit_dist)
-                asm_joint_dist = world.geodesic_distances(assembly_points, blocked=current_blocked) if current_blocked else dict(unblocked_asm_dist)
+            if blocked_changed or exits_changed or asm_changed:
+                free_asm = list(all_asm_zone_cells - occupied_asm) or list(all_asm_zone_cells)
+                unblocked_asm_dist = world.geodesic_distances(free_asm)
+                asm_joint_dist = world.geodesic_distances(free_asm, blocked=current_blocked) if current_blocked else dict(unblocked_asm_dist)
+                asm_occ_version = len(occupied_asm)
 
             cur_broadcasts = closure_manager.active_broadcasts_up_to(t)
 
@@ -797,6 +804,18 @@ def run_concurrent_crowd_simulation(
 
     total_wall_ms = (time.perf_counter() - t_wall_start) * 1000.0
 
+    # Optional run-to-terminal enforcement: anyone still not safe after full flashover
+    # horizon (permanently fire-trapped or algorithm-deadlocked) is finalized as incapacitated.
+    trapped_at_horizon = 0
+    if resolve_unfinished_as_incapacitated:
+        for ag in agents:
+            if ag.phase not in (PHASE_SAFE, PHASE_INCAPACITATED):
+                ag.phase = PHASE_INCAPACITATED
+                ag.fed = 1.0
+                ag.total_reward += cfg.lethal_penalty
+                ag.reward_breakdown["lethal"] = ag.reward_breakdown.get("lethal", 0.0) + cfg.lethal_penalty
+                trapped_at_horizon += 1
+
     # Aggregate statistics (global + per-algorithm breakdown)
     n_agents = max(1, len(agents))
     safe_agents = [a for a in agents if a.phase == PHASE_SAFE]
@@ -846,6 +865,7 @@ def run_concurrent_crowd_simulation(
         "safe_at_assembly": len(safe_agents),
         "evacuated_building": len(out_agents),
         "incapacitated": len(incap_agents),
+        "trapped_at_horizon": trapped_at_horizon,
         "survival_rate": round((len(agents) - len(incap_agents)) / n_agents, 4),
         "assembly_completion_rate": round(len(safe_agents) / n_agents, 4),
         "mean_exit_tick": round(sum(exit_ticks) / len(exit_ticks), 2) if exit_ticks else None,
